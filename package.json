@@ -1,0 +1,47 @@
+{
+  "name": "dsh-magpie-autostart",
+  "version": "0.1.0",
+  "description": "Start Magpie (local LLM gateway) together with DeepSeek Harness.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "magpie",
+    "llm-gateway"
+  ],
+  "homepage": "https://github.com/bafanglaoge/dsh-magpie-autostart#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bafanglaoge/dsh-magpie-autostart.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bafanglaoge/dsh-magpie-autostart/issues"
+  },
+  "author": "bafanglaoge",
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

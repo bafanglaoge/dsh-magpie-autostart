@@ -1,0 +1,17 @@
+# dsh-magpie-autostart — mounts the Magpie launcher into the DSH plugin tree.
+#
+# The plugin probes the gateway address on boot and runs `magpie tray` only
+# when nothing answers there, so a Magpie that is already up (login autostart,
+# a manual launch, an earlier DSH boot) is left alone and no second instance
+# is started.
+#
+# `executable` is omitted on purpose: the plugin finds magpie on PATH, or in
+# MAGPIE_EXE, or in the `executable` option below. Set one of those when your
+# install lives somewhere PATH does not cover.
+- insert:
+    - id: magpie-autostart
+      name: dsh-magpie-autostart
+      config:
+        enabled: true
+        args: [tray]
+        address: '127.0.0.1:3425'
