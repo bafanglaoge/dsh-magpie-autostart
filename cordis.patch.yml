@@ -1,13 +1,13 @@
 # dsh-magpie-autostart — mounts the Magpie launcher into the DSH plugin tree.
 #
-# The plugin probes the gateway address on boot and runs `magpie tray` only
-# when nothing answers there, so a Magpie that is already up (login autostart,
-# a manual launch, an earlier DSH boot) is left alone and no second instance
-# is started.
+# On boot the plugin probes the gateway address and runs `magpie tray` only when
+# nothing answers there, so a Magpie that is already up (login autostart, a
+# manual launch, an earlier DSH boot) is left alone and no second instance is
+# started. On exit it stops the gateway it started itself; see stopOnExit below.
 #
 # `executable` is omitted on purpose: the plugin finds magpie on PATH, or in
-# MAGPIE_EXE, or in the `executable` option below. Set one of those when your
-# install lives somewhere PATH does not cover.
+# MAGPIE_EXE, or in the `executable` option. Set one of those when your install
+# lives somewhere PATH does not cover.
 - insert:
     - id: magpie-autostart
       name: dsh-magpie-autostart
@@ -15,3 +15,11 @@
         enabled: true
         args: [tray]
         address: '127.0.0.1:3425'
+        # started: stop only the gateway this plugin launched (default)
+        # always:  stop whatever Magpie serves when DSH exits, even one DSH
+        #          did not start — use it when Magpie starts at login and you
+        #          want DSH's lifetime to decide
+        # never:   leave Magpie running (0.1 behaviour)
+        stopOnExit: started
+        # stateFile: ''        # gateway record; default ~/.config/magpie/gateway.json
+        # ownTimeoutMs: 3000   # ms allowed for the spawned gateway to record its pid

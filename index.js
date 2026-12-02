@@ -1,5 +1,6 @@
 /**
- * dsh-magpie-autostart — start Magpie together with DeepSeek Harness.
+ * dsh-magpie-autostart — start Magpie together with DeepSeek Harness, and stop
+ * it again when DSH goes away.
  *
  * Magpie serves the local model gateway that DSH providers such as
  * `http://127.0.0.1:3425/v1` point at. This bundle probes that address while
@@ -8,15 +9,23 @@
  * (login autostart, a manual launch, an earlier DSH boot) the probe succeeds
  * and nothing else happens.
  *
+ * On shutdown the plugin stops the gateway it started itself, so DSH and Magpie
+ * live and die together instead of leaving an orphan tray icon behind. Only what
+ * DSH launched is touched by default: a Magpie the user started — or the login
+ * autostart started — survives, because other agents on the machine may be
+ * talking to it. `stopOnExit: always` opts into owning the gateway regardless
+ * of who started it.
+ *
  * The plugin never throws: a missing executable, a refused socket, or a failed
  * spawn is reported through the logger only, so a broken Magpie install can
- * never keep DSH from booting.
+ * never keep DSH from booting or from quitting.
  *
  * @module dsh-magpie-autostart
  */
 
-import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import net from 'node:net'
 
@@ -37,9 +46,25 @@ export const DEFAULTS = Object.freeze({
   probeTimeoutMs: 800,
   /** Milliseconds to wait for the spawned gateway to listen; 0 does not wait. */
   readyTimeoutMs: 0,
+  /**
+   * What to stop when DSH exits: `started` (only the gateway this plugin
+   * launched), `always` (whatever Magpie is serving, even one DSH did not
+   * start), or `never` (leave Magpie running, the pre-0.2 behaviour).
+   */
+  stopOnExit: 'started',
+  /**
+   * Where Magpie records the gateway it serves. Empty means
+   * $MAGPIE_STATE_FILE, then ~/.config/magpie/gateway.json.
+   */
+  stateFile: '',
+  /** Milliseconds allowed for the spawned gateway to claim its state file. */
+  ownTimeoutMs: 3000,
 })
 
 const PREFIX = '[magpie-autostart]'
+
+/** Per-process shutdown bookkeeping, shared across plugin (re)mounts. */
+const REGISTRY = Symbol.for('dsh-magpie-autostart.registry')
 
 /** Candidate file names, per platform, when no explicit path is configured. */
 const CANDIDATES = process.platform === 'win32'
@@ -94,6 +119,83 @@ export function resolveExecutable(configured, env = process.env, exists = exists
   return undefined
 }
 
+/** Where Magpie records the gateway it serves. */
+export function stateFileOf(configured, env = process.env, home = homedir()) {
+  const explicit = String(configured ?? '').trim()
+  if (explicit !== '') return explicit
+  const fromEnv = String(env.MAGPIE_STATE_FILE ?? '').trim()
+  if (fromEnv !== '') return fromEnv
+  return join(home, '.config', 'magpie', 'gateway.json')
+}
+
+/** Read the gateway record Magpie writes while it serves; undefined when absent. */
+export function parseGatewayState(text) {
+  let data
+  try {
+    data = JSON.parse(String(text ?? ''))
+  } catch {
+    return undefined
+  }
+  if (typeof data !== 'object' || data === null) return undefined
+  const pid = Number(data.pid)
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  return {
+    pid,
+    addr: typeof data.addr === 'string' ? data.addr : '',
+    serves: typeof data.serves === 'string' ? data.serves : '',
+  }
+}
+
+/** Read and parse the gateway record; undefined when the file is missing or stale. */
+export function readGatewayState(file, read = readFileSync) {
+  try {
+    return parseGatewayState(read(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Which pid, if any, may be stopped on shutdown.
+ * `started` refuses a gateway that is no longer the one this plugin launched.
+ */
+export function pickStopTarget({ mode, ownedPid, currentPid }) {
+  if (mode === 'never') return undefined
+  if (mode === 'always') return currentPid
+  if (ownedPid === undefined) return undefined
+  if (currentPid === undefined) return ownedPid
+  return currentPid === ownedPid ? ownedPid : undefined
+}
+
+/** True when the pid still belongs to a Magpie process (guards against pid reuse). */
+export function isMagpiePid(pid, run = spawnSync) {
+  const value = Number(pid)
+  if (!Number.isInteger(value) || value <= 0) return false
+  try {
+    const result = process.platform === 'win32'
+      ? run('tasklist', ['/FI', 'PID eq ' + value, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+      : run('ps', ['-p', String(value), '-o', 'comm='], { encoding: 'utf8', timeout: 5000 })
+    return String(result?.stdout ?? '').toLowerCase().includes('magpie')
+  } catch {
+    return false
+  }
+}
+
+/** Stop one process; synchronous on purpose, it runs inside `process.exit`. */
+export function stopPid(pid, run = spawnSync) {
+  const value = Number(pid)
+  try {
+    if (process.platform === 'win32') {
+      const result = run('taskkill', ['/PID', String(value), '/T', '/F'], { windowsHide: true, timeout: 5000 })
+      return result?.status === 0
+    }
+    process.kill(value, 'SIGTERM')
+    return true
+  } catch {
+    return false
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** Poll the endpoint until it listens or the budget runs out. */
@@ -104,6 +206,21 @@ export async function waitForReady(endpoint, budgetMs, stepMs = 200) {
     await sleep(stepMs)
   } while (Date.now() < deadline)
   return false
+}
+
+/**
+ * Wait for Magpie to record a gateway pid that differs from the one seen before
+ * the spawn. That pid — not necessarily the pid we spawned — is the process the
+ * plugin then owns.
+ */
+export async function detectOwnership(stateFile, beforePid, budgetMs, read = readGatewayState) {
+  const deadline = Date.now() + Math.max(0, Number(budgetMs) || 0)
+  do {
+    const current = read(stateFile)
+    if (current !== undefined && current.pid !== beforePid) return current.pid
+    await sleep(100)
+  } while (Date.now() < deadline)
+  return undefined
 }
 
 /** Use the cordis logger when the host provides one, else the console. */
@@ -127,8 +244,42 @@ function makeLog(scope) {
   }
 }
 
+function registryOf() {
+  if (process[REGISTRY] === undefined) process[REGISTRY] = { records: new Map(), installed: false }
+  return process[REGISTRY]
+}
+
+/** Stop the gateway a record stands for, after re-checking who serves it now. */
+export function stopRecord(record, deps = {}) {
+  if (record === undefined || record === null) return false
+  const read = deps.read ?? readGatewayState
+  const nameOf = deps.isMagpiePid ?? isMagpiePid
+  const kill = deps.stopPid ?? stopPid
+  const current = read(record.stateFile)
+  const target = pickStopTarget({ mode: record.mode, ownedPid: record.ownedPid, currentPid: current?.pid })
+  if (target === undefined) return false
+  if (!nameOf(target)) return false
+  return kill(target)
+}
+
+/** Register the record and the single process-wide exit hook that stops it. */
+function armShutdown(record) {
+  const registry = registryOf()
+  registry.records.set(name, record)
+  if (registry.installed) return
+  registry.installed = true
+  process.once('exit', () => {
+    for (const entry of registry.records.values()) {
+      try {
+        stopRecord(entry)
+      } catch { /* an exit hook may not throw */ }
+    }
+  })
+}
+
 /**
- * Start Magpie when the gateway is not already listening.
+ * Start Magpie when the gateway is not already listening, and arm the shutdown
+ * that stops it again when DSH exits.
  * @param ctx - cordis context of the DSH profile.
  * @param config - DEFAULTS overrides from the cordis patch entry.
  */
@@ -141,12 +292,32 @@ export function apply(ctx, config = {}) {
     return
   }
 
+  const stateFile = stateFileOf(options.stateFile)
+  const requested = String(options.stopOnExit ?? 'started')
+  if (requested !== 'started' && requested !== 'always' && requested !== 'never') {
+    log('warn', 'unknown stopOnExit "' + requested + '", treating it as "started"')
+  }
+  const stopMode = requested === 'always' || requested === 'never' ? requested : 'started'
+  const registry = registryOf()
+  const previous = registry.records.get(name)
+
   void (async () => {
     const endpoint = endpointOf(options.address)
     const where = endpoint.host + ':' + endpoint.port
+    const before = readGatewayState(stateFile)
+
+    // A remount (plugin reload) inherits the ownership of the gateway it launched.
+    let ownedPid = previous !== undefined && before !== undefined && previous.ownedPid === before.pid
+      ? previous.ownedPid
+      : undefined
+
+    if (stopMode === 'always' || (stopMode === 'started' && ownedPid !== undefined)) {
+      armShutdown({ mode: stopMode, stateFile, ownedPid })
+    }
 
     if (await probe(endpoint, options.probeTimeoutMs)) {
       log('info', 'gateway already listening on ' + where + ', not starting another')
+      if (stopMode === 'always') log('info', 'stopOnExit=always: it will be stopped when DSH exits')
       return
     }
 
@@ -180,6 +351,18 @@ export function apply(ctx, config = {}) {
       log(ready ? 'info' : 'warn', ready
         ? 'gateway on ' + where + ' is listening'
         : 'gateway on ' + where + ' is still not listening after ' + options.readyTimeoutMs + 'ms')
+    }
+
+    if (stopMode === 'never') return
+
+    ownedPid = ownedPid ?? await detectOwnership(stateFile, before?.pid, options.ownTimeoutMs)
+    if (ownedPid === undefined) {
+      log('warn', 'magpie did not record a gateway pid in ' + stateFile + '; it will outlive DSH')
+      return
+    }
+    if (stopMode === 'started') {
+      armShutdown({ mode: stopMode, stateFile, ownedPid })
+      log('info', 'gateway pid ' + ownedPid + ' is owned by DSH and will be stopped when DSH exits')
     }
   })().catch((error) => {
     log('warn', 'unexpected failure: ' + (error && error.message ? error.message : String(error)))

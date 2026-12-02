@@ -1,7 +1,7 @@
 {
   "name": "dsh-magpie-autostart",
-  "version": "0.1.0",
-  "description": "Start Magpie (local LLM gateway) together with DeepSeek Harness.",
+  "version": "0.2.0",
+  "description": "Start Magpie, the local LLM gateway DeepSeek Harness talks to, with DSH — and stop the gateway it started when DSH exits.",
   "type": "module",
   "main": "index.js",
   "exports": {
